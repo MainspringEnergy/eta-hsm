@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <utility>
 
 #include "../FakeClock.hpp"
 
@@ -246,6 +247,115 @@ TEST(TimerTest, StaticTimerBank)
     bank.checkTimers(epoch + std::chrono::seconds(110), bucket);
     EXPECT_EQ(bucket.getEvent(), Event::eOne);
     EXPECT_TRUE(bucket.empty());
+}
+
+/// Clearing a timer after it has expired has to work with every combination of bank and bucket
+template <typename BankAndBucket>
+class ClearExpiredTimerTest : public ::testing::Test {
+protected:
+    typename BankAndBucket::first_type bank_;
+    typename BankAndBucket::second_type bucket_;
+};
+
+using Bank = TimerBank<TimerTraits<Clock, Event, State>>;
+using StaticBank = StaticTimerBank<TimerTraits<Clock, Event, State>>;
+using BanksAndBuckets =
+    ::testing::Types<std::pair<Bank, OrderedEventBucket<Event>>, std::pair<Bank, PrioritizedEventBucket<Event>>,
+                     std::pair<StaticBank, OrderedEventBucket<Event>>,
+                     std::pair<StaticBank, PrioritizedEventBucket<Event>>>;
+TYPED_TEST_SUITE(ClearExpiredTimerTest, BanksAndBuckets, );
+
+TYPED_TEST(ClearExpiredTimerTest, RemovesOnlyEventsOfClearedTimers)
+{
+    // The same event comes from the user and from the timers of two states
+    this->bucket_.addEvent(Event::eTwo);
+    this->bank_.addTimer(Event::eTwo, State::eRed, epoch + std::chrono::seconds(10));
+    this->bank_.addTimer(Event::eTwo, State::eBlue, epoch + std::chrono::seconds(10));
+    this->bank_.addTimer(Event::eOne, State::eGreen, epoch + std::chrono::seconds(10));
+    this->bank_.checkTimers(epoch + std::chrono::seconds(20), this->bucket_);
+    EXPECT_EQ(this->bucket_.size(), 4);
+
+    this->bank_.clearAllTimersInGroup(State::eRed);
+    EXPECT_EQ(this->bucket_.size(), 3);
+    this->bank_.clearAllTimersInGroup(State::eGreen);
+    EXPECT_EQ(this->bucket_.size(), 2);
+
+    EXPECT_EQ(this->bucket_.getEvent(), Event::eTwo);
+    EXPECT_EQ(this->bucket_.getEvent(), Event::eTwo);
+    EXPECT_TRUE(this->bucket_.empty());
+}
+
+TYPED_TEST(ClearExpiredTimerTest, DoesNotAffectLaterTimers)
+{
+    this->bank_.addTimer(Event::eOne, State::eRed, epoch + std::chrono::seconds(10));
+    this->bank_.checkTimers(epoch + std::chrono::seconds(20), this->bucket_);
+    this->bank_.clearAllTimersInGroup(State::eRed);
+
+    this->bank_.addTimer(Event::eOne, State::eRed, epoch + std::chrono::seconds(30));
+    this->bank_.checkTimers(epoch + std::chrono::seconds(40), this->bucket_);
+    EXPECT_EQ(this->bucket_.getEvent(), Event::eOne);
+    EXPECT_TRUE(this->bucket_.empty());
+}
+
+TYPED_TEST(ClearExpiredTimerTest, RemovesEventsThatHaveWaitedForSeveralChecks)
+{
+    this->bank_.addTimer(Event::eOne, State::eRed, epoch + std::chrono::seconds(10));
+    this->bank_.checkTimers(epoch + std::chrono::seconds(20), this->bucket_);
+    this->bank_.checkTimers(epoch + std::chrono::seconds(30), this->bucket_);
+    this->bank_.clearAllTimersInGroup(State::eRed);
+    EXPECT_TRUE(this->bucket_.empty());
+}
+
+TYPED_TEST(ClearExpiredTimerTest, SettingTheTimerAgainKeepsTheExpiredEvent)
+{
+    this->bank_.addTimer(Event::eOne, State::eRed, epoch + std::chrono::seconds(10));
+    this->bank_.checkTimers(epoch + std::chrono::seconds(20), this->bucket_);
+    this->bank_.addTimer(Event::eOne, State::eRed, epoch + std::chrono::seconds(30));
+    EXPECT_EQ(this->bucket_.size(), 1);
+}
+
+TEST(TimerTest, ClearTimerRemovesEventOfThatTimerOnly)
+{
+    TimerBank<TimerTraits<Clock, Event, State, UniqueId>> bank;
+    OrderedEventBucket<Event> bucket;
+    bank.addTimer(Event::eOne, State::eRed, epoch + std::chrono::seconds(10), UniqueId::eAlpha);
+    bank.addTimer(Event::eOne, State::eRed, epoch + std::chrono::seconds(10), UniqueId::eBravo);
+    bank.addTimer(Event::eTwo, State::eRed, epoch + std::chrono::seconds(10), UniqueId::eAlpha);
+    bank.checkTimers(epoch + std::chrono::seconds(20), bucket);
+
+    bank.clearTimer(Event::eOne, State::eRed, UniqueId::eAlpha);
+    EXPECT_EQ(bucket.size(), 2);
+    bank.clearTimer(Event::eOne, State::eRed, UniqueId::eBravo);
+    EXPECT_EQ(bucket.getEvent(), Event::eTwo);
+    EXPECT_TRUE(bucket.empty());
+}
+
+TEST(TimerTest, PrioritizedBucketKeepsItsOrderWhenATimerIsCleared)
+{
+    TimerBank<TimerTraits<Clock, Event, State>> bank;
+    PrioritizedEventBucket<Event> bucket;
+    bank.addTimer(Event::eOne, State::eRed, epoch + std::chrono::seconds(10));
+    bank.checkTimers(epoch + std::chrono::seconds(20), bucket);
+    bucket.addEvent(Event::eThree);
+    bucket.addEvent(Event::eTwo);
+
+    bank.clearAllTimersInGroup(State::eRed);
+    EXPECT_EQ(bucket.getEvent(), Event::eTwo);
+    EXPECT_EQ(bucket.getEvent(), Event::eThree);
+    EXPECT_TRUE(bucket.empty());
+}
+
+/// A bucket from before addTimerEvent() existed still gets the events of timers
+TEST(TimerTest, BucketWithoutTickets)
+{
+    struct OldBucket : EventBucket<Event> {
+        void addEvent(Event evt) override { last = evt; }
+        Event last{Event::eNone};
+    } bucket;
+    TimerBank<TimerTraits<Clock, Event, State>> bank;
+    bank.addTimer(Event::eTwo, State::eRed, epoch + std::chrono::seconds(10));
+    bank.checkTimers(epoch + std::chrono::seconds(20), bucket);
+    EXPECT_EQ(bucket.last, Event::eTwo);
 }
 
 }  // namespace tests
