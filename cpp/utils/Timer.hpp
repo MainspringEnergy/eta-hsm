@@ -1,8 +1,12 @@
 // eta/hsm/Timer.hpp
 #pragma once
 
+#include <algorithm>
+#include <array>
 #include <chrono>
+#include <memory>
 #include <set>
+#include <vector>
 
 #include "EventBucket.hpp"
 #include "wise_enum/wise_enum.h"
@@ -117,7 +121,7 @@ public:
                   UniqueEnum uniqueId = UniqueEnum::eNone)
     {
         // TODO: Question: Do we want to allow exact duplicates?
-        clearTimer(event, groupId, uniqueId);
+        removeTimer(event, groupId, uniqueId);
         // multiset will take care of sorting by expiration
         mTimers.emplace(Timer<Traits_>(event, groupId, expiration, uniqueId));
     }
@@ -127,32 +131,22 @@ public:
                   UniqueEnum uniqueId = UniqueEnum::eNone)
     {
         // TODO: Question: Do we want to allow exact duplicates?
-        clearTimer(event, groupId, uniqueId);
+        removeTimer(event, groupId, uniqueId);
         // multiset will take care of sorting by expiration
         mTimers.emplace(Timer<Traits_>(event, groupId, mLastTimeValue + duration_ms, uniqueId));
     }
 
-    /// clear (remove) a specific timer
+    /// clear (remove) a specific timer, including its event if that is still waiting in the event bucket
     void clearTimer(Event event, GroupEnum groupId, UniqueEnum uniqueId = UniqueEnum::eNone)
     {
-        // brute force search and then remove
-        for (auto it = mTimers.begin(); it != mTimers.end();)
-        {
-            if (it->event() == event && it->groupId() == groupId && it->uniqueId() == uniqueId)
-            {
-                it = mTimers.erase(it);
-                // keep searching since there might be multiples
-            }
-            else
-            {
-                // We have to increment the iterator ourselves to avoid the for loop trying to
-                // increment the iterator we just removed above.
-                ++it;
-            }
-        }
+        removeTimer(event, groupId, uniqueId);
+        cancelFired([&](const Timer<Traits_>& timer) {
+            return timer.event() == event && timer.groupId() == groupId && timer.uniqueId() == uniqueId;
+        });
     }
 
-    /// clear (remove) all timers associated with a particular state
+    /// clear (remove) all timers associated with a particular state, including their events that are still waiting in
+    /// the event bucket
     void clearAllTimersInGroup(GroupEnum groupId)
     {
         // brute force search and then remove
@@ -170,6 +164,7 @@ public:
                 ++it;
             }
         }
+        cancelFired([&](const Timer<Traits_>& timer) { return timer.groupId() == groupId; });
     }
 
     /// check timers and add all fired events to the event bucket
@@ -178,13 +173,18 @@ public:
         // To avoid interacting with clocks, we will hold the last time value that we have seen.
         mLastTimeValue = now;
 
+        // Forget the events that have left the bucket
+        mFired.erase(std::remove_if(mFired.begin(), mFired.end(),
+                                    [](const Fired& fired) { return fired.counter.use_count() == 1; }),
+                     mFired.end());
+
         // For now, let's make sure we catch ALL expired timers
         // Note: they will come out in age order, but what we choose to then do with the events is independent
-        Event event = checkForSingleFiredEvent(now);
-        while (event != Event::eNone)
+        while (!empty() && mTimers.begin()->expired(now))
         {
-            eventBucket.addEvent(event);
-            event = checkForSingleFiredEvent(now);
+            mFired.push_back({*mTimers.begin(), std::make_shared<unsigned>(0)});
+            mTimers.erase(mTimers.begin());
+            eventBucket.addTimerEvent(mFired.back().timer.event(), TimerTicket{mFired.back().counter});
         }
     }
 
@@ -215,7 +215,45 @@ public:
 
 protected:
 private:
+    /// A timer that has expired and whose event may still be waiting in the event bucket
+    struct Fired {
+        Timer<Traits_> timer;
+        std::shared_ptr<unsigned> counter;
+    };
+
+    void removeTimer(Event event, GroupEnum groupId, UniqueEnum uniqueId)
+    {
+        // brute force search and then remove
+        for (auto it = mTimers.begin(); it != mTimers.end();)
+        {
+            if (it->event() == event && it->groupId() == groupId && it->uniqueId() == uniqueId)
+            {
+                it = mTimers.erase(it);
+                // keep searching since there might be multiples
+            }
+            else
+            {
+                // We have to increment the iterator ourselves to avoid the for loop trying to
+                // increment the iterator we just removed above.
+                ++it;
+            }
+        }
+    }
+
+    template <typename Predicate>
+    void cancelFired(Predicate matches)
+    {
+        for (auto& fired : mFired)
+        {
+            if (matches(fired.timer))
+            {
+                ++*fired.counter;
+            }
+        }
+    }
+
     std::multiset<Timer<Traits_>> mTimers{};
+    std::vector<Fired> mFired{};
     /// Keep the "latest" timer value around for future use
     std::chrono::time_point<Clock> mLastTimeValue{};
 };
@@ -246,7 +284,13 @@ public:
     //    >;
 
     /// Default initializes all elements of mTimers array to "disarmed"
-    StaticTimerBank() {}
+    StaticTimerBank()
+    {
+        for (auto& counter : mCounters)
+        {
+            counter = std::make_shared<unsigned>(0);
+        }
+    }
 
     /// set timer to expire at a specified time_point in the future
     void addTimer(Event event, GroupEnum groupId, std::chrono::time_point<Clock> expiration)
@@ -265,8 +309,12 @@ public:
         addTimer(event, groupId, mLastTimeValue + duration_ms);
     }
 
-    /// clear a specific timer
-    void clearTimer(GroupEnum groupId) { mTimers.at(static_cast<size_t>(groupId)).disarm(); }
+    /// clear a specific timer, including its event if that is still waiting in the event bucket
+    void clearTimer(GroupEnum groupId)
+    {
+        mTimers.at(static_cast<size_t>(groupId)).disarm();
+        ++*mCounters.at(static_cast<size_t>(groupId));
+    }
 
     /// Since StaticTimerBank only allows one timer per group, clearing all timers in the
     /// group is the same thing as clearing **the** timer for the group in the function above.
@@ -281,11 +329,12 @@ public:
 
         // For now, let's make sure we catch ALL expired timers
         // Note: they will come out in GroupEnum order, which is differnt from TimerBank
-        for (auto& timer : mTimers)
+        for (size_t i = 0; i < mTimers.size(); ++i)
         {
+            auto& timer = mTimers[i];
             if (timer.armed() && timer.expired(now))
             {
-                eventBucket.addEvent(timer.event());
+                eventBucket.addTimerEvent(timer.event(), TimerTicket{mCounters[i]});
                 timer.disarm();
             }
         }
@@ -295,6 +344,8 @@ protected:
 private:
     // Using a static array with one timer allowed per state
     std::array<Timer<Traits_>, wise_enum::size<GroupEnum>> mTimers{};
+    /// Changed each time the timer of a state is cleared, see TimerTicket
+    std::array<std::shared_ptr<unsigned>, wise_enum::size<GroupEnum>> mCounters{};
     /// Keep the "latest" timer value around for future use
     std::chrono::time_point<Clock> mLastTimeValue{};
 };
