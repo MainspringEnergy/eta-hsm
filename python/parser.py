@@ -681,12 +681,16 @@ class StateMachine:
                 # If the current state is already the max depth, then drop
                 # transitions to our own substates (instead of letting the
                 # next elif redirect them to ourselves)
-                break
-            elif do_not_expand is not None and state.name in do_not_expand:
+                continue
+            elif (
+                do_not_expand is not None
+                and state.name in do_not_expand
+                and self.state(transition.target).is_substate_of(state.name)
+            ):
                 # If the current state is explicitly not going to be expanded,
                 # then drop transitions to our own substates so that they do
                 # not get auto-drawn.
-                break
+                continue
             elif (
                 max_depth is not None
                 and self.state(transition.target).levels_of_nesting_below(top)
