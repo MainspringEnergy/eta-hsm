@@ -49,7 +49,7 @@ public:
 
     friend class TopState<ExampleControl>;
 
-    using Clock = std::chrono::system_clock;
+    using Clock = std::chrono::steady_clock;
     using EventScheduler = eta_hsm::utils::TimerBank<eta_hsm::utils::TimerTraits<Clock, Event, StateEnum>>;
 
     /// Get a reference to the "limited" EventBucket interface for collecting events

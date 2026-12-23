@@ -41,7 +41,7 @@ struct Output {
     float dummy;
 };
 
-using Clock = std::chrono::system_clock;
+using Clock = std::chrono::steady_clock;
 
 struct StateMachineTraits {
     using Clock = update_control::Clock;
