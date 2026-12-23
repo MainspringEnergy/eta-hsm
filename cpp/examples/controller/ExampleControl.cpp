@@ -28,7 +28,7 @@ void ExampleControl::update(const examples::controller::Input& input)
     // Typically, we would give the underlying state machine a chance to update its timers
     // here, but for unit testability, I've broken this out as a separate call from the unit test
     // so that I can pass in fake clock times.
-    // mEventScheduler.checkTimers(std::chrono::system_clock::now(), mEventBucket);
+    // mEventScheduler.checkTimers(Clock::now(), mEventBucket);
 
     // Select which event to dispatch state machine with.
     // Specific logic of how events are categorized, prioritized, flushed, etc... is up to the
